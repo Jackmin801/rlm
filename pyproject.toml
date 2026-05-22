@@ -29,6 +29,9 @@ dependencies = [
     "rich>=13.0.0",
 ]
 
+[project.scripts]
+rlm-agent = "rlm.agent.cli:main"
+
 [project.urls]
 Homepage = "https://github.com/alexzhang13/rlm"
 Repository = "https://github.com/alexzhang13/rlm"
