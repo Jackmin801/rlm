@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,7 @@ class SessionStore:
     def __init__(self, sessions_dir: str | Path | None = None):
         self.sessions_dir = resolve_sessions_dir(sessions_dir)
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.Lock()
 
     def session_path(self, session_id: str) -> Path:
         return self.sessions_dir / f"{session_id}.jsonl"
@@ -30,7 +32,7 @@ class SessionStore:
             "timestamp": time.time(),
             **record,
         }
-        with path.open("a", encoding="utf-8") as file:
+        with self.lock, path.open("a", encoding="utf-8") as file:
             json.dump(payload, file, default=json_default, separators=(",", ":"))
             file.write("\n")
 

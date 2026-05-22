@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import socket
 import socketserver
@@ -11,9 +12,12 @@ from pathlib import Path
 from typing import Any
 
 from rlm.agent.session import AgentSession, session_config_from_rpc
+from rlm.agent.store import SessionStore
 
 JSONRPC_VERSION = "2.0"
 DEFAULT_SOCKET_NAME = "rlm-agent.sock"
+SESSION_ACTIONS = ("new", "kill", "attach", "detach", "rename", "list", "fork")
+LOGGER = logging.getLogger("rlm.agent.daemon")
 
 
 class DaemonError(Exception):
@@ -24,18 +28,25 @@ class DaemonError(Exception):
 
 
 class RLMAgentDaemon:
-    def __init__(self):
+    def __init__(self, store: SessionStore | None = None):
         self.sessions: dict[str, AgentSession] = {}
+        self.attachments: dict[str, set[str]] = {}
         self.lock = threading.Lock()
+        self.store = store or SessionStore()
 
     def handle(self, method: str, params: dict[str, Any]) -> Any:
         handlers: dict[str, Callable[[dict[str, Any]], Any]] = {
             "ping": self.ping,
             "session/new": self.new_session,
+            "session/kill": self.kill_session,
             "session/list": self.list_sessions,
             "session/get": self.get_session,
+            "session/attach": self.attach_session,
+            "session/detach": self.detach_session,
+            "session/rename": self.rename_session,
+            "session/fork": self.fork_session,
             "session/prompt": self.prompt_session,
-            "session/close": self.close_session,
+            "session/close": self.kill_session,
             "session/events": self.session_events,
         }
         if method not in handlers:
@@ -53,15 +64,18 @@ class RLMAgentDaemon:
         if title is not None and not isinstance(title, str):
             raise ValueError("title must be a string")
         config = session_config_from_rpc(params)
-        session = AgentSession(cwd=cwd, config=config, title=title)
+        session = AgentSession(cwd=cwd, config=config, title=title, store=self.store)
         with self.lock:
             self.sessions[session.session_id] = session
+            self.attachments[session.session_id] = set()
+        self.log_action("new", session.session_id, {"cwd": cwd, "title": session.title})
         return session.snapshot()
 
     def list_sessions(self, params: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
             sessions = [session.snapshot() for session in self.sessions.values()]
         sessions.sort(key=lambda item: item["updatedAt"], reverse=True)
+        self.log_action("list", None, {"count": len(sessions)})
         return {"sessions": sessions, "nextCursor": None}
 
     def get_session(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -79,14 +93,87 @@ class RLMAgentDaemon:
             raise ValueError("prompt must be a string")
         return session.run_prompt(prompt)
 
-    def close_session(self, params: dict[str, Any]) -> dict[str, Any]:
+    def kill_session(self, params: dict[str, Any]) -> dict[str, Any]:
         session_id = self.require_session_id(params)
         with self.lock:
-            session = self.sessions.pop(session_id, None)
+            session = self.sessions.get(session_id)
         if session is None:
             raise KeyError(f"Unknown session: {session_id}")
+        self.log_action("kill", session_id, {})
         session.close()
+        with self.lock:
+            self.sessions.pop(session_id, None)
+            self.attachments.pop(session_id, None)
         return {"sessionId": session_id}
+
+    def attach_session(self, params: dict[str, Any]) -> dict[str, Any]:
+        session = self.require_session(params)
+        attachment_id = params.get("attachmentId")
+        if not isinstance(attachment_id, str) or not attachment_id:
+            attachment_id = f"attach_{threading.get_ident()}"
+        with self.lock:
+            self.attachments.setdefault(session.session_id, set()).add(attachment_id)
+        self.log_action("attach", session.session_id, {"attachmentId": attachment_id})
+        return {
+            "session": session.snapshot(),
+            "history": session.history(),
+            "events": session.event_log(),
+            "attachmentId": attachment_id,
+        }
+
+    def detach_session(self, params: dict[str, Any]) -> dict[str, Any]:
+        session = self.require_session(params)
+        attachment_id = params.get("attachmentId")
+        if attachment_id is not None and not isinstance(attachment_id, str):
+            raise ValueError("attachmentId must be a string")
+        with self.lock:
+            attached = self.attachments.setdefault(session.session_id, set())
+            if attachment_id is None:
+                attached.clear()
+            else:
+                attached.discard(attachment_id)
+        self.log_action("detach", session.session_id, {"attachmentId": attachment_id})
+        return {"sessionId": session.session_id}
+
+    def rename_session(self, params: dict[str, Any]) -> dict[str, Any]:
+        session = self.require_session(params)
+        title = params.get("title")
+        if not isinstance(title, str):
+            raise ValueError("title must be a string")
+        session.rename(title)
+        self.log_action("rename", session.session_id, {"title": title})
+        return session.snapshot()
+
+    def fork_session(self, params: dict[str, Any]) -> dict[str, Any]:
+        source = self.require_session(params)
+        title = params.get("title")
+        if title is not None and not isinstance(title, str):
+            raise ValueError("title must be a string")
+        fork_title = title or f"{source.title} fork"
+        forked = AgentSession(
+            cwd=source.cwd,
+            config=source.config,
+            title=fork_title,
+            store=self.store,
+        )
+        forked.copy_turns_from(source)
+        forked.append_event("session_forked", {"sourceSessionId": source.session_id})
+        with self.lock:
+            self.sessions[forked.session_id] = forked
+            self.attachments[forked.session_id] = set()
+        source.persist_action(
+            "fork",
+            {
+                "forkedSessionId": forked.session_id,
+                "title": fork_title,
+            },
+        )
+        self.log_action(
+            "fork",
+            forked.session_id,
+            {"sourceSessionId": source.session_id, "title": fork_title},
+        )
+        return forked.snapshot()
 
     def session_events(self, params: dict[str, Any]) -> dict[str, Any]:
         session = self.require_session(params)
@@ -109,6 +196,31 @@ class RLMAgentDaemon:
         if not isinstance(session_id, str) or not session_id:
             raise ValueError("sessionId must be a non-empty string")
         return session_id
+
+    def log_action(
+        self,
+        action: str,
+        session_id: str | None,
+        payload: dict[str, Any],
+    ) -> None:
+        if action not in SESSION_ACTIONS:
+            raise ValueError(f"Unknown session action: {action}")
+        record = {
+            "type": "action",
+            "action": action,
+            "sessionId": session_id,
+            "payload": payload,
+        }
+        LOGGER.info("action=%s session=%s payload=%s", action, session_id, payload)
+        if session_id is None:
+            self.store.append_daemon_record(record)
+            return
+        with self.lock:
+            session = self.sessions.get(session_id)
+        if session is not None:
+            session.persist_action(action, payload)
+        else:
+            self.store.append_session_record(session_id, record)
 
 
 class AgentRPCHandler(socketserver.StreamRequestHandler):
@@ -216,6 +328,7 @@ def remove_stale_socket(socket_path: str) -> None:
 def serve(socket_path: str | None = None) -> None:
     resolved_socket_path = socket_path_from_env(socket_path)
     server = make_server(resolved_socket_path)
+    LOGGER.info("daemon listening on %s", resolved_socket_path)
     try:
         server.serve_forever()
     finally:

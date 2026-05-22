@@ -3,10 +3,13 @@ from __future__ import annotations
 import importlib.metadata
 import json
 import sys
+import threading
+import time
 import uuid
 from typing import Any, TextIO
 
 from rlm.agent.client import AgentClientError, AgentDaemonClient
+from rlm.agent.updates import format_update_for_text
 
 ACP_PROTOCOL_VERSION = 1
 
@@ -23,6 +26,7 @@ class ACPStdioServer:
         self.stdin = stdin or sys.stdin
         self.stdout = stdout or sys.stdout
         self.stderr = stderr or sys.stderr
+        self.attachments: dict[str, str] = {}
 
     def run(self) -> None:
         for line in self.stdin:
@@ -124,7 +128,17 @@ class ACPStdioServer:
 
     def load_session(self, params: dict[str, Any], replay: bool) -> dict[str, Any]:
         session_id = require_string(params, "sessionId")
-        result = self.client.request("session/get", {"sessionId": session_id})
+        attachment_id = self.attachments.setdefault(
+            session_id,
+            f"acp_{uuid.uuid4().hex[:12]}",
+        )
+        result = self.client.request(
+            "session/attach",
+            {
+                "sessionId": session_id,
+                "attachmentId": attachment_id,
+            },
+        )
         if replay:
             for turn in result.get("history", []):
                 role = turn.get("role")
@@ -146,7 +160,8 @@ class ACPStdioServer:
 
     def close_session(self, params: dict[str, Any]) -> dict[str, Any]:
         session_id = require_string(params, "sessionId")
-        self.client.request("session/close", {"sessionId": session_id})
+        self.client.request("session/kill", {"sessionId": session_id})
+        self.attachments.pop(session_id, None)
         return {}
 
     def prompt_session(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -183,12 +198,10 @@ class ACPStdioServer:
         )
 
         try:
-            result = self.client.request(
-                "session/prompt",
-                {
-                    "sessionId": session_id,
-                    "prompt": prompt,
-                },
+            result = self.run_prompt_with_streaming_updates(
+                session_id,
+                prompt,
+                tool_call_id,
             )
         except AgentClientError as exc:
             self.send_session_update(
@@ -240,6 +253,72 @@ class ACPStdioServer:
             },
         )
         return {"stopReason": "end_turn"}
+
+    def run_prompt_with_streaming_updates(
+        self,
+        session_id: str,
+        prompt: str,
+        tool_call_id: str,
+    ) -> dict[str, Any]:
+        cursor = self.client.request("session/events", {"sessionId": session_id, "after": 0})[
+            "next"
+        ]
+        result_box: dict[str, Any] = {}
+        error_box: dict[str, Exception] = {}
+
+        def run_prompt() -> None:
+            try:
+                result_box["result"] = self.client.request(
+                    "session/prompt",
+                    {
+                        "sessionId": session_id,
+                        "prompt": prompt,
+                    },
+                )
+            except Exception as exc:
+                error_box["error"] = exc
+
+        worker = threading.Thread(target=run_prompt, daemon=True)
+        worker.start()
+        while worker.is_alive():
+            cursor = self.emit_new_intermediate_events(session_id, tool_call_id, cursor)
+            time.sleep(0.1)
+        worker.join()
+        self.emit_new_intermediate_events(session_id, tool_call_id, cursor)
+        if "error" in error_box:
+            raise error_box["error"]
+        return result_box["result"]
+
+    def emit_new_intermediate_events(
+        self,
+        session_id: str,
+        tool_call_id: str,
+        cursor: int,
+    ) -> int:
+        result = self.client.request("session/events", {"sessionId": session_id, "after": cursor})
+        for event in result["events"]:
+            if event.get("type") != "intermediate_output":
+                continue
+            update = event["payload"]
+            self.send_session_update(
+                session_id,
+                {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": tool_call_id,
+                    "status": "in_progress",
+                    "content": [
+                        {
+                            "type": "content",
+                            "content": {
+                                "type": "text",
+                                "text": format_update_for_text(update).strip(),
+                            },
+                        }
+                    ],
+                    "rawOutput": update,
+                },
+            )
+        return result["next"]
 
     def send_session_update(self, session_id: str, update: dict[str, Any]) -> None:
         self.send_notification(

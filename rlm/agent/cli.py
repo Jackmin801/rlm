@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import sys
+import threading
+import time
+import uuid
 from typing import Any
 
 from rlm.agent.acp import ACPStdioServer
@@ -15,6 +19,7 @@ from rlm.agent.session import (
     DEFAULT_MODEL,
     AgentSessionConfig,
 )
+from rlm.agent.updates import format_update_for_text
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -34,6 +39,9 @@ def build_parser() -> argparse.ArgumentParser:
         description="Prototype daemon and ACP frontend for persistent RLM sessions.",
     )
     parser.add_argument("--socket", help="Unix socket path for the RLM agent daemon")
+    add_session_config_args(parser)
+    parser.add_argument("--cwd", default=os.getcwd(), help=argparse.SUPPRESS)
+    parser.add_argument("--title", help=argparse.SUPPRESS)
     subparsers = parser.add_subparsers(dest="command")
 
     daemon_parser = subparsers.add_parser("daemon", help="Manage the local daemon")
@@ -60,12 +68,22 @@ def build_parser() -> argparse.ArgumentParser:
     attach_parser.add_argument("session_id")
     attach_parser.set_defaults(func=attach_command)
 
-    prompt_parser = subparsers.add_parser("prompt", help="Run one prompt against a session")
-    prompt_parser.add_argument("session_id")
-    prompt_parser.add_argument("prompt", nargs=argparse.REMAINDER)
-    prompt_parser.set_defaults(func=prompt_command)
+    detach_parser = subparsers.add_parser("detach", help="Detach frontend state from a session")
+    detach_parser.add_argument("session_id")
+    detach_parser.add_argument("--attachment-id")
+    detach_parser.set_defaults(func=detach_command)
 
-    kill_parser = subparsers.add_parser("kill", help="Close a daemon session")
+    rename_parser = subparsers.add_parser("rename", help="Rename a session")
+    rename_parser.add_argument("session_id")
+    rename_parser.add_argument("title")
+    rename_parser.set_defaults(func=rename_command)
+
+    fork_parser = subparsers.add_parser("fork", help="Fork a session conversation")
+    fork_parser.add_argument("session_id")
+    fork_parser.add_argument("--title")
+    fork_parser.set_defaults(func=fork_command)
+
+    kill_parser = subparsers.add_parser("kill", help="Kill a daemon session")
     kill_parser.add_argument("session_id")
     kill_parser.set_defaults(func=kill_command)
 
@@ -102,6 +120,7 @@ def add_session_config_args(parser: argparse.ArgumentParser) -> None:
 
 
 def daemon_start_command(args: argparse.Namespace) -> int:
+    configure_logging()
     socket_path = socket_path_from_env(args.socket)
     print(f"RLM agent daemon listening on {socket_path}")
     try:
@@ -148,25 +167,38 @@ def attach_command(args: argparse.Namespace) -> int:
     return 0
 
 
-def prompt_command(args: argparse.Namespace) -> int:
-    prompt = " ".join(args.prompt).strip()
-    if not prompt:
-        prompt = sys.stdin.read().strip()
-    if not prompt:
-        raise AgentClientError("prompt must not be empty")
-    result = client_from_args(args).request(
-        "session/prompt",
+def detach_command(args: argparse.Namespace) -> int:
+    params: dict[str, Any] = {"sessionId": args.session_id}
+    if args.attachment_id:
+        params["attachmentId"] = args.attachment_id
+    client_from_args(args).request("session/detach", params)
+    print(args.session_id)
+    return 0
+
+
+def rename_command(args: argparse.Namespace) -> int:
+    session = client_from_args(args).request(
+        "session/rename",
         {
             "sessionId": args.session_id,
-            "prompt": prompt,
+            "title": args.title,
         },
     )
-    print(result["response"])
+    print(f"{session['sessionId']}\t{session['title']}")
+    return 0
+
+
+def fork_command(args: argparse.Namespace) -> int:
+    params: dict[str, Any] = {"sessionId": args.session_id}
+    if args.title:
+        params["title"] = args.title
+    session = client_from_args(args).request("session/fork", params)
+    print(session["sessionId"])
     return 0
 
 
 def kill_command(args: argparse.Namespace) -> int:
-    client_from_args(args).request("session/close", {"sessionId": args.session_id})
+    client_from_args(args).request("session/kill", {"sessionId": args.session_id})
     print(args.session_id)
     return 0
 
@@ -217,40 +249,102 @@ def create_session(args: argparse.Namespace) -> dict[str, Any]:
 
 def attach(args: argparse.Namespace, session_id: str) -> None:
     client = client_from_args(args)
-    result = client.request("session/get", {"sessionId": session_id})
+    attachment_id = f"cli_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    result = client.request(
+        "session/attach",
+        {
+            "sessionId": session_id,
+            "attachmentId": attachment_id,
+        },
+    )
     session = result["session"]
     print(f"Attached {session_id} ({session['status']})")
     for turn in result["history"]:
         role = turn["role"]
         print(f"\n{role}> {turn['content']}")
 
-    while True:
-        try:
-            prompt = input("\nrlm> ").strip()
-        except EOFError:
-            print()
-            return
-        if prompt in {":q", ":quit", "exit", "quit"}:
-            return
-        if prompt == ":history":
-            history = client.request("session/get", {"sessionId": session_id})["history"]
-            for turn in history:
-                print(f"\n{turn['role']}> {turn['content']}")
-            continue
-        if not prompt:
-            continue
-        result = client.request(
-            "session/prompt",
+    try:
+        while True:
+            try:
+                prompt = input("\nrlm> ").strip()
+            except EOFError:
+                print()
+                return
+            if prompt in {":q", ":quit", ":detach", "exit", "quit"}:
+                return
+            if prompt == ":history":
+                history = client.request("session/get", {"sessionId": session_id})["history"]
+                for turn in history:
+                    print(f"\n{turn['role']}> {turn['content']}")
+                continue
+            if not prompt:
+                continue
+            result = run_prompt_with_streaming_updates(
+                client,
+                session_id,
+                prompt,
+                lambda update: print(format_update_for_text(update)),
+            )
+            print(f"\nagent> {result['response']}")
+    finally:
+        client.request(
+            "session/detach",
             {
                 "sessionId": session_id,
-                "prompt": prompt,
+                "attachmentId": attachment_id,
             },
         )
-        print(f"\nagent> {result['response']}")
 
 
 def client_from_args(args: argparse.Namespace) -> AgentDaemonClient:
     return AgentDaemonClient(args.socket)
+
+
+def run_prompt_with_streaming_updates(
+    client: AgentDaemonClient,
+    session_id: str,
+    prompt: str,
+    emit_update,
+) -> dict[str, Any]:
+    cursor = client.request("session/events", {"sessionId": session_id, "after": 0})["next"]
+    result_box: dict[str, Any] = {}
+    error_box: dict[str, Exception] = {}
+
+    def run_prompt() -> None:
+        try:
+            result_box["result"] = client.request(
+                "session/prompt",
+                {
+                    "sessionId": session_id,
+                    "prompt": prompt,
+                },
+            )
+        except Exception as exc:
+            error_box["error"] = exc
+
+    worker = threading.Thread(target=run_prompt, daemon=True)
+    worker.start()
+    while worker.is_alive():
+        cursor = emit_new_intermediate_events(client, session_id, cursor, emit_update)
+        time.sleep(0.1)
+    worker.join()
+    emit_new_intermediate_events(client, session_id, cursor, emit_update)
+    if "error" in error_box:
+        raise error_box["error"]
+    return result_box["result"]
+
+
+def emit_new_intermediate_events(
+    client: AgentDaemonClient,
+    session_id: str,
+    cursor: int,
+    emit_update,
+) -> int:
+    result = client.request("session/events", {"sessionId": session_id, "after": cursor})
+    for event in result["events"]:
+        if event.get("type") == "intermediate_output":
+            emit_update(event["payload"])
+    return result["next"]
 
 
 def parse_json_object(raw: str, name: str) -> dict[str, Any]:
@@ -261,6 +355,13 @@ def parse_json_object(raw: str, name: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise AgentClientError(f"{name} must be a JSON object")
     return value
+
+
+def configure_logging() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
 
 
 if __name__ == "__main__":

@@ -74,6 +74,7 @@ class RLM:
         on_subcall_complete: Callable[[int, str, float, str | None], None] | None = None,
         on_iteration_start: Callable[[int, int], None] | None = None,
         on_iteration_complete: Callable[[int, int, float], None] | None = None,
+        on_iteration: Callable[[int, int, RLMIteration], None] | None = None,
     ):
         """
         Args:
@@ -108,6 +109,7 @@ class RLM:
             on_subcall_complete: Callback fired when a child RLM completes. Args: (depth, model, duration, error_or_none).
             on_iteration_start: Callback fired when an iteration starts. Args: (depth, iteration_num).
             on_iteration_complete: Callback fired when an iteration completes. Args: (depth, iteration_num, duration).
+            on_iteration: Callback fired with the full completed iteration. Args: (depth, iteration_num, iteration).
         """
         # Store config for spawning per-completion
         self.backend = backend
@@ -152,6 +154,7 @@ class RLM:
         self.on_subcall_complete = on_subcall_complete
         self.on_iteration_start = on_iteration_start
         self.on_iteration_complete = on_iteration_complete
+        self.on_iteration = on_iteration
 
         # Tracking (cumulative across all calls including children)
         self._cumulative_cost: float = 0.0
@@ -366,6 +369,12 @@ class RLM:
                             final_answer = block.result.final_answer
                             break
                     iteration.final_answer = final_answer
+
+                    if self.on_iteration:
+                        try:
+                            self.on_iteration(self.depth, i + 1, iteration)
+                        except Exception:
+                            pass
 
                     # Store as best partial answer (most recent response with content)
                     if iteration.response and iteration.response.strip():
@@ -778,6 +787,7 @@ class RLM:
             # Propagate callbacks to children for nested tracking
             on_subcall_start=self.on_subcall_start,
             on_subcall_complete=self.on_subcall_complete,
+            on_iteration=self.on_iteration,
         )
         try:
             result = child.completion(prompt, root_prompt=None)

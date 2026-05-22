@@ -81,7 +81,7 @@ make quickstart
 
 ## Prototype: RLM Agent Daemon
 
-This repo includes an early prototype of a daemon-owned RLM session runner with an ACP stdio bridge. The daemon keeps persistent RLM sessions alive, while `rlm-agent` and ACP clients act as frontends.
+This repo includes an early prototype of a daemon-owned RLM session runner with an ACP stdio bridge. The daemon keeps persistent RLM sessions alive, while `rlm-agent` and ACP clients act as frontends. Session conversations and lifecycle actions are appended to JSONL files in `~/.rlm-agent/sessions/`. Attached clients display visible RLM iteration text, generated code, stdout/stderr, recursive subcall outputs, and final answer signals before the final agent reply.
 
 Start the daemon in one terminal:
 ```bash
@@ -91,17 +91,20 @@ uv run rlm-agent daemon start
 Exercise the plumbing without an API key:
 ```bash
 SESSION_ID=$(uv run rlm-agent new --dry-run --title smoke)
-uv run rlm-agent prompt "$SESSION_ID" "hello daemon"
-uv run rlm-agent attach "$SESSION_ID"
+printf "hello daemon\n:detach\n" | uv run rlm-agent attach "$SESSION_ID"
 uv run rlm-agent list
+uv run rlm-agent rename "$SESSION_ID" "renamed smoke"
+uv run rlm-agent fork "$SESSION_ID"
 uv run rlm-agent daemon stop
 ```
 
 Run a real RLM-backed session by omitting `--dry-run` and passing the same model/backend options as the Python API:
 ```bash
 SESSION_ID=$(uv run rlm-agent new --backend openai --model gpt-5-nano)
-uv run rlm-agent prompt "$SESSION_ID" "Print the first 10 powers of two."
+uv run rlm-agent attach "$SESSION_ID"
 ```
+
+Running `uv run rlm-agent` with no action creates a new session and immediately attaches. The session actions are `new`, `kill`, `attach`, `detach`, `rename`, `list`, and `fork`; `daemon` and `acp` are service entry points.
 
 ACP-compatible clients can launch the stdio bridge:
 ```bash
